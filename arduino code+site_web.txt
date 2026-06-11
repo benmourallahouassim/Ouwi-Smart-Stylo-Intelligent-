@@ -1,0 +1,538 @@
+#include <WiFi.h>
+#include <Wire.h>
+#include <MPU6050_tockn.h>
+#include <WebServer.h>
+
+// ========== IMU ==========
+MPU6050 mpu(Wire);
+
+// ========== WIFI (HOTSPOT) ==========
+const char* ssid     = "realme C25Y";   // بدّل اسم الـ Hotspot
+const char* password = "ramy2022";    // بدّل كلمة السر
+
+// ========== PYTHON SERVER (PC IP) ==========
+const char* host = " 10.141.28.124";    // IPv4 تاع PC
+const int   port = 5000;
+
+// ========== ID ==========
+const char* HAND_ID = "RightHand";
+
+WiFiClient client;
+WebServer web(80);
+
+bool run = false;
+unsigned long lastReconnectAttempt = 0;
+const unsigned long RECONNECT_INTERVAL = 5000;
+
+// Labels from web
+String currentPerson  = "";
+String currentWord    = "";
+String currentQuality = "good"; // good | bad
+
+// Counter (per person+word+quality)
+const int TARGET_REPS = 10;
+int repCount = 0;
+String lastKey = "";
+
+// Filtered IMU values
+float axF=0, ayF=0, azF=1;
+float gxF=0, gyF=0, gzF=0;
+
+// ========== Helpers ==========
+bool hasLabels(){
+  return currentPerson.length() > 0 && currentWord.length() > 0;
+}
+
+String cleanLabel(String s){
+  s.trim();
+  s.replace(" ", "_");
+  s.replace(",", "_");
+  s.replace("\n", "");
+  s.replace("\r", "");
+  return s;
+}
+
+String makeKey(){
+  return currentPerson + "|" + currentWord + "|" + currentQuality;
+}
+
+void syncCounterKey(){
+  String k = makeKey();
+  if(k != lastKey){
+    lastKey = k;
+    repCount = 0; // reset when person/word/quality changes
+  }
+}
+
+// ========== WEB PAGE (Dark UI + graphs + Good/Bad + counter) ==========
+const char MAIN_page[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Pen</title>
+
+<style>
+  *{box-sizing:border-box;margin:0;padding:0;}
+  body{
+    font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+    background:#0f172a;
+    color:#e5e7eb;
+    padding:20px;
+  }
+  .container{max-width:900px;margin:auto;}
+  h2{margin-bottom:10px;color:#38bdf8;}
+  h3{color:#38bdf8;margin-bottom:6px;}
+
+  .card{
+    background:#020617;
+    border:1px solid #1e293b;
+    border-radius:16px;
+    padding:16px 18px;
+    margin-top:14px;
+    box-shadow:0 8px 20px rgba(0,0,0,0.35);
+  }
+
+  .row{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;}
+
+  label{
+    font-weight:600;
+    color:#cbd5e1;
+    margin-bottom:6px;
+    display:block;
+  }
+
+  input[type="text"]{
+    width:100%;
+    padding:10px 12px;
+    border-radius:10px;
+    border:1px solid #334155;
+    background:#0b1220;
+    color:#e5e7eb;
+    font-size:14px;
+  }
+
+  input[type="text"]:focus{
+    outline:none;
+    border-color:#38bdf8;
+    box-shadow:0 0 0 3px #38bdf833;
+  }
+
+  .btn{
+    padding:10px 18px;
+    border-radius:999px;
+    border:none;
+    cursor:pointer;
+    font-weight:800;
+    margin-left:6px;
+  }
+
+  .btn-primary{background:#38bdf8;color:#020617;}
+  .btn-primary:hover{filter:brightness(0.95);}
+
+  .btn-secondary{background:#22c55e;color:#020617;}
+  .btn-secondary:hover{filter:brightness(0.95);}
+
+  .badge{
+    padding:4px 10px;
+    border-radius:999px;
+    font-size:12px;
+    font-weight:900;
+  }
+
+  .badge-green{background:#064e3b;color:#34d399;border:1px solid #065f46;}
+  .badge-red{background:#450a0a;color:#fca5a5;border:1px solid #7f1d1d;}
+  .badge-warn{background:#3b2f0a;color:#facc15;border:1px solid #7c5c12;}
+
+  table{width:100%;margin-top:8px;border-collapse:collapse;}
+  td{padding:4px 0;}
+  td:first-child{color:#94a3b8;}
+  .value{font-family:ui-monospace,Menlo,Consolas,monospace;color:#e2e8f0;}
+
+  canvas{
+    width:100%;
+    height:200px;
+    background:#020617;
+    border-radius:12px;
+    border:1px solid #334155;
+    margin-top:10px;
+    display:block;
+  }
+
+  .qwrap{
+    display:flex; gap:14px; align-items:center;
+    background:#0b1220; border:1px solid #334155;
+    border-radius:12px; padding:10px 12px;
+  }
+  .qwrap label{margin:0; display:flex; gap:8px; align-items:center; font-weight:900;}
+  .qwrap input{transform:scale(1.15);}
+
+  .counter{
+    margin-bottom:10px;
+    color:#cbd5e1;
+    font-weight:900;
+  }
+</style>
+</head>
+
+<body>
+<div class="container">
+  <h2>ouwi Smart Pen – Data Collection</h2>
+
+  <div class="card">
+    <div class="row">
+      <div style="flex:1;min-width:230px">
+        <label>👤 Person</label>
+        <input id="person" type="text" placeholder="مثال: p1 أو wassim">
+      </div>
+
+      <div style="flex:1;min-width:230px">
+        <label>✍️ Word</label>
+        <input id="word" type="text" placeholder="مثال: salam أو kataba">
+      </div>
+
+      <div style="flex:1;min-width:230px">
+        <label>✅/❌ Quality</label>
+        <div class="qwrap">
+          <label><input type="radio" name="q" value="good" checked onchange="setQ(this.value)"> Good</label>
+          <label><input type="radio" name="q" value="bad" onchange="setQ(this.value)"> Bad</label>
+        </div>
+      </div>
+
+      <div style="min-width:260px;text-align:right">
+        <div style="margin-bottom:8px">
+          <span id="status" class="badge badge-red">STOPPED</span>
+        </div>
+
+        <div class="counter">
+          📌 Record: <span id="cnt">0</span> / <span id="tgt">10</span>
+        </div>
+
+        <button class="btn btn-primary" onclick="start()">Enregistrer</button>
+        <button class="btn btn-secondary" onclick="stopRec()">Stop</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Accelerometer</h3>
+    <table>
+      <tr><td>Ax</td><td class="value" id="ax">0</td></tr>
+      <tr><td>Ay</td><td class="value" id="ay">0</td></tr>
+      <tr><td>Az</td><td class="value" id="az">1</td></tr>
+    </table>
+  </div>
+
+  <div class="card">
+    <h3>Gyroscope</h3>
+    <table>
+      <tr><td>Gx</td><td class="value" id="gx">0</td></tr>
+      <tr><td>Gy</td><td class="value" id="gy">0</td></tr>
+      <tr><td>Gz</td><td class="value" id="gz">0</td></tr>
+    </table>
+  </div>
+
+  <div class="card">
+    <h3>Ax Graph</h3>
+    <canvas id="c1" width="600" height="200"></canvas>
+  </div>
+
+  <div class="card">
+    <h3>Gy Graph</h3>
+    <canvas id="c2" width="600" height="200"></canvas>
+  </div>
+</div>
+
+<script>
+let histAx = [];
+let histGy = [];
+const MAX = 80;
+
+async function setQ(v){
+  try{ await fetch(`/quality?q=${encodeURIComponent(v)}`); }catch(e){}
+}
+
+async function start(){
+  const p=document.getElementById("person").value.trim();
+  const w=document.getElementById("word").value.trim();
+  if(!p||!w){alert("دخل اسم الشخص والكلمة");return;}
+
+  const s=document.getElementById("status");
+  s.textContent="STARTING...";
+  s.className="badge badge-warn";
+
+  await fetch(`/start?person=${encodeURIComponent(p)}&word=${encodeURIComponent(w)}`);
+  setTimeout(update, 200);
+}
+
+async function stopRec(){
+  const s=document.getElementById("status");
+  s.textContent="STOPPING...";
+  s.className="badge badge-warn";
+
+  await fetch("/stop");
+  setTimeout(update, 200);
+}
+
+async function update(){
+  try{
+    const r=await fetch("/data");
+    if(!r.ok) return;
+    const d=await r.json();
+
+    ax.textContent=d.ax.toFixed(2);
+    ay.textContent=d.ay.toFixed(2);
+    az.textContent=d.az.toFixed(2);
+    gx.textContent=d.gx.toFixed(2);
+    gy.textContent=d.gy.toFixed(2);
+    gz.textContent=d.gz.toFixed(2);
+
+    document.getElementById("cnt").textContent = d.count;
+    document.getElementById("tgt").textContent = d.target;
+
+    const s=document.getElementById("status");
+    if(d.running){
+      s.textContent="RUNNING";
+      s.className="badge badge-green";
+    }else{
+      s.textContent="STOPPED";
+      s.className="badge badge-red";
+    }
+
+    // draw only when running (lighter)
+    if(d.running){
+      histAx.push(d.ax);
+      histGy.push(d.gy);
+      if(histAx.length>MAX) histAx.shift();
+      if(histGy.length>MAX) histGy.shift();
+      draw("c1", histAx, "#38bdf8");
+      draw("c2", histGy, "#f43f5e");
+    }
+  }catch(e){}
+}
+
+function draw(canvasId, data, color){
+  const c = document.getElementById(canvasId);
+  const ctx = c.getContext("2d");
+  ctx.clearRect(0,0,c.width,c.height);
+  if(data.length < 2) return;
+
+  let minV=data[0], maxV=data[0];
+  for(let i=1;i<data.length;i++){
+    if(data[i] < minV) minV = data[i];
+    if(data[i] > maxV) maxV = data[i];
+  }
+  const range = (maxV - minV) || 0.001;
+
+  ctx.beginPath();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2;
+
+  data.forEach((v,i)=>{
+    const x=i*(c.width/(MAX-1));
+    const y=(c.height-10) - ((v-minV)/range)*(c.height-20);
+    if(i===0) ctx.moveTo(x,y);
+    else ctx.lineTo(x,y);
+  });
+  ctx.stroke();
+}
+
+setInterval(update, 600);
+update();
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ========== TCP connect ==========
+bool connectToServer(){
+  if(client.connected()) return true;
+
+  Serial.print("Connecting to Python ");
+  Serial.print(host); Serial.print(":"); Serial.print(port);
+  Serial.print(" ... ");
+
+  if(client.connect(host, port)){
+    Serial.println("OK");
+    return true;
+  }
+  Serial.println("FAILED");
+  return false;
+}
+
+// ========== HTTP handlers ==========
+void handleRoot(){ web.send(200,"text/html",MAIN_page); }
+
+void handleQuality(){
+  if(web.hasArg("q")){
+    currentQuality = cleanLabel(web.arg("q"));
+    currentQuality.toLowerCase();
+    if(currentQuality != "good" && currentQuality != "bad") currentQuality = "good";
+    Serial.println("Quality=" + currentQuality);
+    syncCounterKey();
+  }
+  web.send(200,"text/plain","OK");
+}
+
+void handleStart(){
+  if (web.hasArg("person")) currentPerson = cleanLabel(web.arg("person"));
+  if (web.hasArg("word"))   currentWord   = cleanLabel(web.arg("word"));
+
+  Serial.println("HTTP /start");
+  Serial.println("Person=" + currentPerson + " | Word=" + currentWord + " | Quality=" + currentQuality);
+
+  if(!hasLabels()){
+    web.send(400,"text/plain","Missing person/word");
+    return;
+  }
+
+  syncCounterKey();
+  run = true;
+
+  if(client.connected()) client.stop();
+  delay(120);
+  client = WiFiClient();
+
+  if(connectToServer()){
+    client.print("META," + String(HAND_ID) + "," + currentPerson + "," + currentWord + "," + currentQuality + "\n");
+  }
+
+  web.send(200,"text/plain","OK");
+}
+
+void handleStop(){
+  Serial.println("HTTP /stop");
+
+  bool wasRunning = run;
+  run = false;
+
+  if(client.connected()){
+    client.print("END\n");
+    client.flush();
+    delay(50);
+    client.stop();
+    Serial.println("TCP closed");
+  }
+
+  // increment counter only if we really stopped a recording
+  if(wasRunning && hasLabels()){
+    syncCounterKey();
+    if(repCount < TARGET_REPS) repCount++;
+  }
+
+  web.send(200,"text/plain","OK");
+}
+
+void handleData(){
+  syncCounterKey();
+
+  String j = "{";
+  j += "\"ax\":" + String(axF,3) + ",";
+  j += "\"ay\":" + String(ayF,3) + ",";
+  j += "\"az\":" + String(azF,3) + ",";
+  j += "\"gx\":" + String(gxF,3) + ",";
+  j += "\"gy\":" + String(gyF,3) + ",";
+  j += "\"gz\":" + String(gzF,3) + ",";
+  j += "\"running\":" + String(run ? "true" : "false") + ",";
+  j += "\"count\":" + String(repCount) + ",";
+  j += "\"target\":" + String(TARGET_REPS);
+  j += "}";
+  web.send(200,"application/json",j);
+}
+
+// ========== SETUP ==========
+void setup(){
+  Serial.begin(115200);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+
+  Serial.print("Connecting WiFi");
+  unsigned long t0 = millis();
+  while(WiFi.status()!=WL_CONNECTED && millis()-t0 < 25000){
+    delay(400);
+    Serial.print(".");
+  }
+
+  if(WiFi.status()==WL_CONNECTED){
+    Serial.println("\nWiFi connected!");
+    Serial.print("ESP32 IP: ");
+    Serial.println(WiFi.localIP());
+  }else{
+    Serial.println("\nFAILED WiFi (check 2.4GHz/SSID/PASS).");
+  }
+
+  Wire.begin(21,22);
+  mpu.begin();
+  mpu.calcGyroOffsets(true);
+  Serial.println("MPU ready");
+
+  web.on("/", handleRoot);
+  web.on("/quality", handleQuality);
+  web.on("/start", handleStart);
+  web.on("/stop", handleStop);
+  web.on("/data", handleData);
+  web.begin();
+  Serial.println("Web server started (80)");
+}
+
+// ========== LOOP ==========
+void loop(){
+  web.handleClient();
+
+  if(!run) return;
+  if(WiFi.status()!=WL_CONNECTED) return;
+
+  // Reconnect TCP if needed
+  if(!client.connected()){
+    unsigned long now = millis();
+    if(now - lastReconnectAttempt > RECONNECT_INTERVAL){
+      lastReconnectAttempt = now;
+      if(connectToServer()){
+        if(hasLabels()){
+          client.print("META," + String(HAND_ID) + "," + currentPerson + "," + currentWord + "," + currentQuality + "\n");
+        }
+      }
+    }
+    delay(50);
+    return;
+  }
+
+  // read IMU
+  mpu.update();
+
+  float aX = mpu.getAccX();
+  float aY = mpu.getAccY();
+  float aZ = mpu.getAccZ();
+  float gX = mpu.getGyroX();
+  float gY = mpu.getGyroY();
+  float gZ = mpu.getGyroZ();
+
+  // smoothing
+  float alpha = 0.1;
+  axF += alpha * (aX - axF);
+  ayF += alpha * (aY - ayF);
+  azF += alpha * (aZ - azF);
+  gxF += alpha * (gX - gxF);
+  gyF += alpha * (gY - gyF);
+  gzF += alpha * (gZ - gzF);
+
+  // send line (8 fields) using snprintf (stable)
+  char line[128];
+  snprintf(line, sizeof(line),
+    "%s,%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f\n",
+    HAND_ID, (unsigned long)millis(),
+    axF, ayF, azF, gxF, gyF, gzF
+  );
+  client.write((const uint8_t*)line, strlen(line));
+
+  // flush every 1s
+  static unsigned long lastFlush=0;
+  if(millis() - lastFlush > 1000){
+    client.flush();
+    lastFlush = millis();
+  }
+
+  delay(50); // 20Hz
+}
